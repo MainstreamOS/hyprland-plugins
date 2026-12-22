@@ -8,6 +8,7 @@
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/config/ConfigManager.hpp>
+#include <hyprland/src/config/shared/actions/ConfigActions.hpp>
 #include <hyprland/src/config/shared/parserUtils/ParserUtils.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/event/EventBus.hpp>
@@ -180,6 +181,19 @@ int setLuaTitle(lua_State* L) {
     return 0;
 }
 
+int closeLuaWindow(lua_State* L) {
+    std::optional<PHLWINDOW> window;
+    if (!lua_isnoneornil(L, 1)) {
+        const auto W = Config::Lua::Bindings::Internal::windowFromLuaSelectorOrObject(L, 1, "hl.plugin.hyprbars.close_window");
+        if (!W)
+            return Config::Lua::Bindings::Internal::configError(L, "hl.plugin.hyprbars.close_window: expected a window");
+        window = W;
+    }
+
+    (void)Config::Actions::closeWindow(window);
+    return 0;
+}
+
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     PHANDLE = handle;
 
@@ -256,6 +270,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     static auto P6 = Event::bus()->m_events.input.mouse.axis.listen([&](IPointer::SAxisEvent e, Event::SCallbackInfo& info) { CHyprBar::onMouseAxis(e, info); });
 
     HyprlandAPI::addLuaFunction(PHANDLE, "hyprbars", "set_title", ::setLuaTitle);
+    HyprlandAPI::addLuaFunction(PHANDLE, "hyprbars", "close_window", ::closeLuaWindow);
 
     HyprlandAPI::addLuaFunction(PHANDLE, "hyprbars", "add_button", ::newLuaButton);
     static auto P4 = Event::bus()->m_events.config.preReload.listen([&] { onPreConfigReload(); });

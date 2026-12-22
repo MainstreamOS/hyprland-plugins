@@ -35,6 +35,7 @@
 #include <climits>
 #include <cmath>
 #include <dlfcn.h>
+#include <format>
 #include <linux/input-event-codes.h>
 
 using namespace Render::GL;
@@ -250,6 +251,33 @@ bool CHyprBar::focusWindow() {
     return true;
 }
 
+// Run a bar button or gesture action directly against this bar's window.
+// "hyprbars:close" closes the window synchronously inside the compositor,
+// avoiding the async hyprctl focus race under follow_mouse. Any shell command
+// containing "{window}" has it replaced with this window's address selector.
+void CHyprBar::runAction(const std::string& cmd) {
+    if (cmd.empty())
+        return;
+
+    const auto PWINDOW = m_pWindow.lock();
+    if (!validMapped(PWINDOW))
+        return;
+
+    if (cmd == "hyprbars:close") {
+        (void)Config::Actions::closeWindow(PWINDOW);
+        return;
+    }
+
+    std::string expanded = cmd;
+    if (expanded.find("{window}") != std::string::npos) {
+        const std::string addr = std::format("address:0x{:x}", reinterpret_cast<uintptr_t>(PWINDOW.get()));
+        for (size_t pos = 0; (pos = expanded.find("{window}", pos)) != std::string::npos; pos += addr.size())
+            expanded.replace(pos, 8, addr);
+    }
+
+    Config::Supplementary::executor()->spawn(expanded);
+}
+
 // The bar the pointer is on. Only one window is in sight under the pointer, so
 // at most one bar can be.
 WP<CHyprBar> CHyprBar::barAtPointer() {
@@ -338,7 +366,7 @@ void CHyprBar::onMouseAxis(IPointer::SAxisEvent e, Event::SCallbackInfo& info) {
     gesture.stepped = true;
 
     if (bar->focusWindow())
-        Config::Supplementary::executor()->spawn(CMD);
+        bar->runAction(CMD);
 }
 
 // A middle click runs on_middle_click when the button comes back up over the
@@ -357,7 +385,7 @@ bool CHyprBar::onMiddleButton(Event::SCallbackInfo& info, IPointer::SButtonEvent
         const auto ON_MIDDLE_CLICK = g_pGlobalState->onMiddleClick->value();
 
         if (!ON_MIDDLE_CLICK.empty() && pointerOnBar() && focusWindow())
-            Config::Supplementary::executor()->spawn(ON_MIDDLE_CLICK);
+            runAction(ON_MIDDLE_CLICK);
 
         return true;
     }
@@ -391,20 +419,31 @@ void CHyprBar::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonEvent 
     if (e.button == BTN_MIDDLE && onMiddleButton(info, e))
         return;
 
-    if (!inputIsValid())
+    if (e.button != BTN_LEFT)
         return;
 
     if (e.state != WL_POINTER_BUTTON_STATE_PRESSED) {
+        // Always let the bar that took the press handle its matching release,
+        // even if focus or pointer position shifted before release.
+        if (m_bCancelledDown || m_bDraggingThis || m_bDragPending || m_iPressedButton >= 0) {
+            handleUpEvent(info);
+            return;
+        }
+        if (!inputIsValid())
+            return;
         handleUpEvent(info);
         return;
     }
+
+    if (info.cancelled || !inputIsValid())
+        return;
 
     handleDownEvent(info, std::nullopt);
 }
 
 void CHyprBar::onTouchDown(Event::SCallbackInfo& info, ITouch::SDownEvent e) {
     // Don't do anything if you're already grabbed a window with another finger
-    if (!inputIsValid() || e.touchID != 0)
+    if (info.cancelled || !inputIsValid() || e.touchID != 0)
         return;
 
     handleDownEvent(info, e);
@@ -414,7 +453,7 @@ void CHyprBar::onTouchUp(Event::SCallbackInfo& info, ITouch::SUpEvent e) {
     // A tap on a button, or a double tap, leaves no drag pending, and its press
     // was taken all the same: left armed, the bar would swallow the release of
     // the next mouse click in the window.
-    if (!m_bTouchEv || e.touchID != m_touchId || !(m_bDragPending || m_bCancelledDown || m_bDraggingThis))
+    if (!m_bTouchEv || e.touchID != m_touchId || !(m_bDragPending || m_bCancelledDown || m_bDraggingThis || m_iPressedButton >= 0))
         return;
 
     handleUpEvent(info);
@@ -537,12 +576,14 @@ void CHyprBar::handleDownEvent(Event::SCallbackInfo& info, std::optional<ITouch:
     info.cancelled   = true;
     m_bCancelledDown = true;
 
+    m_iPressedButton = -1;
+
     if (doButtonPress(BARPADDING, BARBUTTONPADDING, HEIGHT, COORDS, BUTTONSRIGHT))
         return;
 
     if (!ON_DOUBLE_CLICK.empty() &&
         std::chrono::duration_cast<std::chrono::milliseconds>(Time::steadyNow() - m_lastMouseDown).count() < 400 /* Arbitrary delay I found suitable */) {
-        Config::Supplementary::executor()->spawn(ON_DOUBLE_CLICK);
+        runAction(ON_DOUBLE_CLICK);
         m_bDragPending = false;
     } else {
         m_lastMouseDown = Time::steadyNow();
@@ -589,10 +630,14 @@ void CHyprBar::handleUpEvent(Event::SCallbackInfo& info) {
 
     m_bCancelledDown = false;
 
+    const int  pressedButton = m_iPressedButton;
+    const bool wasTouch      = m_bTouchEv;
+    m_iPressedButton         = -1;
+
     if (m_bDraggingThis) {
         g_layoutManager->endDragTarget();
         m_bDraggingThis = false;
-        if (m_bTouchEv)
+        if (wasTouch)
             (void)Config::Actions::floatWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_DISABLE);
 
         LOG(Log::DEBUG, "[hyprbars] Dragging ended on {:x}", (uintptr_t)m_pWindow.lock().get());
@@ -601,6 +646,15 @@ void CHyprBar::handleUpEvent(Event::SCallbackInfo& info) {
     m_bDragPending = false;
     m_bTouchEv     = false;
     m_touchId      = 0;
+
+    // Fire button actions on release (after cancelling the release event so it
+    // never leaks underneath if the action closes the window), matching
+    // onMiddleButton's slide-off-to-cancel behavior.
+    if (pressedButton >= 0 && static_cast<size_t>(pressedButton) < g_pGlobalState->buttons.size() && validMapped(m_pWindow)) {
+        const bool stillOverButton = wasTouch || (pressedButton < 32 && (hoveredButtons() & (1U << pressedButton)) != 0);
+        if (stillOverButton)
+            runAction(g_pGlobalState->buttons[pressedButton].cmd);
+    }
 }
 
 void CHyprBar::handleMovement() {
@@ -614,13 +668,13 @@ bool CHyprBar::doButtonPress(Config::INTEGER barPadding, Config::INTEGER barButt
     //check if on a button
     float offset = barPadding;
 
-    for (auto& b : g_pGlobalState->buttons) {
-        const auto BARBUF     = Vector2D{(int)assignedBoxGlobal().w, barHeight};
-        Vector2D   currentPos = Vector2D{(BUTTONSRIGHT ? BARBUF.x - barButtonPadding - b.size - offset : offset), (BARBUF.y - b.size) / 2.0}.floor();
+    for (size_t i = 0; i < g_pGlobalState->buttons.size(); ++i) {
+        const auto& b          = g_pGlobalState->buttons[i];
+        const auto  BARBUF     = Vector2D{(int)assignedBoxGlobal().w, barHeight};
+        Vector2D    currentPos = Vector2D{(BUTTONSRIGHT ? BARBUF.x - barButtonPadding - b.size - offset : offset), (BARBUF.y - b.size) / 2.0}.floor();
 
         if (VECINRECT(COORDS, currentPos.x, currentPos.y, currentPos.x + b.size + barButtonPadding, currentPos.y + b.size)) {
-            // hit on close
-            Config::Supplementary::executor()->spawn(b.cmd);
+            m_iPressedButton = static_cast<int>(i);
             return true;
         }
 

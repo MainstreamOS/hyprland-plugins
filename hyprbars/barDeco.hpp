@@ -71,6 +71,7 @@ class CHyprBar : public IHyprWindowDecoration {
     bool                       m_bBarHovered        = false;
     bool                       m_bLastEnabledState  = false;
     bool                       m_bWindowHasFocus    = false;
+    int                        m_iPressedButton     = -1;
     std::optional<CHyprColor>  m_bForcedBarColor;
     std::optional<CHyprColor>  m_bForcedTitleColor;
     std::optional<std::string> m_forcedTitle;
@@ -106,6 +107,7 @@ class CHyprBar : public IHyprWindowDecoration {
     bool inputIsValid();
     bool pointerOnBar();
     bool focusWindow();
+    void runAction(const std::string& cmd);
     static WP<CHyprBar> barAtPointer();
     void onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonEvent e);
     bool onMiddleButton(Event::SCallbackInfo& info, IPointer::SButtonEvent e);
